@@ -288,9 +288,12 @@ struct Params { double width = 2000, height = 2000, sheep_density = 0.96, fox_de
                 double hunt_p_culpeo = 0.0;                 // prob. de abatir un culpeo dentro del radio, por salida
                 double hunt_chilla_ratio = 0.05;            // prob. chilla = hunt_p_culpeo * ratio (cacería selectiva)
                 double hunt_radius = 500.0;                 // radio de detección/tiro del ovejero (m)
+                double hunt_fear_radius = -1.0;             // radio donde el zorro memoriza la zona sin morir (m); <0 = igual a hunt_radius
                 double hunt_outing_prob = 1.0;              // prob. de salir cada día hábil (1 = régimen B; baja + p alta = régimen A)
                 const char* hunt_farms = nullptr;           // estancias que cazan "1,0,0,0,1" (orden farm_id); nullptr = todas
                 const char* farm_out_path = nullptr;        // CSV de resultados por estancia (se agrega una fila por semilla y estancia)
+                double immig_days = 0.0;                    // inmigración compensatoria de zorros: escala (días) con que se repone el déficit (0 = cerrado)
+                double immig_edge_m = 500.0;                // franja del borde del dominio por donde entran los inmigrantes (m)
                 const char* unit_out_path = nullptr;        // CSV por potrero (requiere --paddocks): muertes, horas-perro y horas-zorro
                 // Vegetación real: sobrescribe los rásters sintéticos DESPUÉS de generarlos
                 // (build_rasters consume el RNG de build; así el resto de la población es idéntico).
@@ -513,6 +516,7 @@ struct Model {
     int current_hour = 0; uint64_t step_count = 0;
     long sheep_killed = 0, hares_killed = 0, predation_attempts = 0, att_sheep = 0, att_hare = 0;
     long foxes_hunted = 0;   // zorros abatidos por cacería humana
+    long foxes_immigrated = 0; int n_culpeo0 = 0, n_chilla0 = 0;   // inmigración compensatoria
     long culpeos_hunted = 0, chillas_hunted = 0, hunt_outings = 0;   // desglose (régimen B)
     double dog_max_flock_dist = 0.0;   // diagnóstico: máxima distancia perro-centro de su rebaño tras moverse
     long fence_slides = 0, fence_stuck = 0;   // diagnóstico regla de cerco 1: pasos desviados / sin salida (fase A: atómicos)
@@ -1186,10 +1190,20 @@ static long hunt_events_b(Model& m, uint64_t step, uint64_t seed) {
         const Animal& ref = m.agents[flock[(size_t)(r.unit() * flock.size())]];
         const double hx = ref.x, hy = ref.y; m.hunt_outings++;
         if (f < (int)m.outings_farm.size()) m.outings_farm[f]++;
+        // Radio de matar (hunt_radius) y radio de asustar (hunt_fear_radius): entre ambos
+        // el zorro no muere pero memoriza la zona (perros zorreros que persiguen más lejos
+        // de lo que matan). Esos zorros no consumen RNG; con fear <= radio de matar es el
+        // camino original -> bit-idéntico.
+        const double rk = P.hunt_radius, rf = std::max(rk, P.hunt_fear_radius);
         for (auto& a : m.agents) {
             if (!a.alive || a.species != FOX) continue;
-            const double dx = a.x - hx, dy = a.y - hy;
-            if (dx * dx + dy * dy > P.hunt_radius * P.hunt_radius) continue;
+            const double dx = a.x - hx, dy = a.y - hy, d2 = dx * dx + dy * dy;
+            if (d2 > rf * rf) continue;
+            if (d2 > rk * rk) {   // solo miedo
+                a.danger_zones.push_back({hx, hy, now, HUNT_FEAR_INTENSITY});
+                if (a.danger_zones.size() > 64) a.danger_zones.erase(a.danger_zones.begin());
+                continue;
+            }
             const double p = a.is_chilla ? P.hunt_p_culpeo * P.hunt_chilla_ratio : P.hunt_p_culpeo;
             if (r.unit() < p) { a.alive = false; shot++; (a.is_chilla ? m.chillas_hunted : m.culpeos_hunted)++;
                 if (f < (int)m.culpeos_hunted_farm.size()) (a.is_chilla ? m.chillas_hunted_farm : m.culpeos_hunted_farm)[f]++; }
@@ -1201,6 +1215,50 @@ static long hunt_events_b(Model& m, uint64_t step, uint64_t seed) {
     }
     m.foxes_hunted += shot;
     return shot;
+}
+
+// Inmigración compensatoria de zorros (Lieury et al. 2015, J Wildl Manage 79:425,
+// doi:10.1002/jwmg.850: la remoción de zorros se compensa por inmigración). El dominio
+// es una parte de un paisaje mayor: cada día, el déficit de cada especie respecto de su
+// población inicial (zorros abatidos) se repone con probabilidad 1 - exp(-1/immig_days)
+// por zorro faltante, es decir, el déficit decae con escala immig_days. Los inmigrantes
+// entran por tierra en una franja de immig_edge_m junto al borde del dominio. RNG propio
+// por (seed, día, sal) -> no altera el de los agentes. Inerte si immig_days <= 0
+// (bit-idéntico). Los nuevos zorros se agregan a phaseB y foxidx.
+static const uint64_t IMMIG_SALT = 0xD000000000000000ULL;
+static long fox_immigration(Model& m, uint64_t step, uint64_t seed, std::vector<int>& phaseB, std::vector<int>& foxidx) {
+    const Params& P = m.params;
+    if (P.immig_days <= 0.0 || step == 0 || step % 24 != 0) return 0;
+    long nc = 0, nch = 0;
+    for (auto& a : m.agents) if (a.alive && a.species == FOX) (a.is_chilla ? nch : nc)++;
+    const long def[2] = {std::max(0L, (long)m.n_culpeo0 - nc), std::max(0L, (long)m.n_chilla0 - nch)};
+    if (def[0] + def[1] == 0) return 0;
+    const double pr = 1.0 - std::exp(-1.0 / P.immig_days);
+    PRng r(agent_seed(seed, step, IMMIG_SALT));
+    const double W = P.width, H = P.height, E = std::min(P.immig_edge_m, 0.5 * std::min(W, H));
+    long added = 0;
+    for (int sp = 0; sp < 2; ++sp) for (long k = 0; k < def[sp]; ++k) {
+        if (r.unit() >= pr) continue;
+        Animal a{}; a.species = FOX; a.alive = true; a.energy = 100; a.mother = -1; a.is_chilla = (sp == 1);
+        int tries = 0;
+        do {   // borde elegido en proporción a su largo; profundidad uniforme en la franja
+            const double u = r.unit() * 2.0 * (W + H), d = r.range(0.0, E);
+            if (u < W)            { a.x = u;           a.y = d; }
+            else if (u < 2.0 * W) { a.x = u - W;       a.y = H - d; }
+            else if (u < 2.0 * W + H) { a.x = d;       a.y = u - 2.0 * W; }
+            else                  { a.x = W - d;       a.y = u - 2.0 * W - H; }
+        } while (!m.is_land(a.x, a.y) && ++tries < 10000);
+        if (!m.is_land(a.x, a.y)) continue;   // sin borde terrestre: no entra
+        a.hunger = r.range(0.3, 0.7);
+        a.risk_aversion = (BASE_RISK_AVERSION + r.range(-0.1, 0.1)) * (a.is_chilla ? 0.7 : 1.0);
+        a.predation_eff = P.fox_predation_effectiveness;
+        a.territory_radius = a.is_chilla ? CHILLA_TERRITORY_RADIUS : FOX_TERRITORY_RADIUS;
+        m.agents.push_back(a);
+        const int idx = (int)m.agents.size() - 1; phaseB.push_back(idx); foxidx.push_back(idx);
+        added++;
+    }
+    m.foxes_immigrated += added;
+    return added;
 }
 
 static long hunt_events(Model& m, uint64_t step, uint64_t seed) {
@@ -1570,6 +1628,7 @@ static void build_model(const Params& params, uint64_t seed, Model& m,
         m.agents.push_back(a);
     }
     int n_chillas = (int)std::lround(params.chilla_density * wild_km2);
+    m.n_culpeo0 = n_foxes; m.n_chilla0 = n_chillas;   // población de referencia para la inmigración
     for (int k = 0; k < n_chillas; ++k) {
         Animal a{}; a.species = FOX; a.is_chilla = true; a.alive = true; a.energy = 100; a.mother = -1;
         place_wild(a);

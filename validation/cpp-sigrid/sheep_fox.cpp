@@ -113,6 +113,7 @@ static double run_loss_rate(const Params& params_in, uint64_t seed, uint64_t n_d
         if (hare_births(m, phaseA) > 0) { fdprey.resize(m.agents.size()); fdhares.resize(m.agents.size(), 0); }
         if (step % 24 == 0) hare_cull(m);
         hunt_events(m, step, seed);   // cacería humana (inerte si hunt_prob<=0)
+        if (fox_immigration(m, step, seed, phaseB, foxidx) > 0) { fdprey.resize(m.agents.size()); fdhares.resize(m.agents.size(), 0); }
         // presencia de zorros por estancia (horas-zorro): mide el desplazamiento de H1
         if (farm_out) for (auto& a : m.agents) if (a.alive && a.species == FOX) {
             const int f = m.farm_of(a.x, a.y); (a.is_chilla ? m.chilla_hours_farm : m.culpeo_hours_farm)[f] += 1.0; }
@@ -172,6 +173,7 @@ static double run_loss_rate(const Params& params_in, uint64_t seed, uint64_t n_d
         if (m.has_paddocks()) { fprintf(stderr, "  [ovejas/potrero]"); for (int u = 0; u < m.n_units; ++u) fprintf(stderr, " u%d(f%d)=%ld", u, m.unit_farm[u], per_unit[u]); fprintf(stderr, "\n"); }
         { long nc = 0, nch = 0;
           for (auto& a : m.agents) if (a.alive && a.species == FOX) (a.is_chilla ? nch : nc)++;
+          fprintf(stderr, "  [inmigracion] escala %.0f d | zorros inmigrantes %ld | poblacion inicial: culpeos %d chillas %d\n", m.params.immig_days, m.foxes_immigrated, m.n_culpeo0, m.n_chilla0);
           fprintf(stderr, "  [caza] salidas %ld | culpeos cazados %ld | chillas cazadas %ld | vivos al final: culpeos %ld chillas %ld\n",
                   m.hunt_outings, m.culpeos_hunted, m.chillas_hunted, nc, nch);
           fprintf(stderr, "  [perro] distancia max. al centro de su rebaño: %.0f m (correa %.0f m)\n", m.dog_max_flock_dist, m.params.dog_leash); }
@@ -207,10 +209,14 @@ int main(int argc, char** argv) {
     p.hunt_p_culpeo = darg("--hunt-p-culpeo", 0.0);
     p.hunt_chilla_ratio = darg("--hunt-chilla-ratio", p.hunt_chilla_ratio);
     p.hunt_radius = darg("--hunt-radius", p.hunt_radius);
+    p.hunt_fear_radius = darg("--hunt-fear-radius", p.hunt_fear_radius);   // radio de asustar (>= --hunt-radius; default = igual)
     p.hunt_outing_prob = darg("--hunt-outing-prob", p.hunt_outing_prob);   // régimen A: prob. baja de salir
     p.hunt_farms = sarg("--hunt-farms");          // estancias que cazan "1,0,0,0,1"
     p.farm_out_path = sarg("--farm-out");         // CSV por estancia y semilla
-    p.unit_out_path = sarg("--unit-out");         // CSV por potrero y semilla (requiere --paddocks)
+    p.unit_out_path = sarg("--unit-out");
+    p.immig_days = darg("--immig-days", 0.0);     // inmigración compensatoria de zorros (escala en días; 0 = cerrado)
+    p.immig_edge_m = darg("--immig-edge", p.immig_edge_m);
+    if (p.immig_days < 0) { std::fprintf(stderr, "abortando: --immig-days debe ser >= 0\n"); return 2; }         // CSV por potrero y semilla (requiere --paddocks)
     p.veg_quality_path = sarg("--veg-quality");   // calidad de forraje real (formato .farms)
     p.veg_cover_path = sarg("--veg-cover");       // cobertura real (formato .farms)
     p.cover_effect = darg("--cover-effect", p.cover_effect);   // coef. cobertura en la captura (default +0,05)
@@ -238,6 +244,7 @@ int main(int argc, char** argv) {
     if (!(p.hunt_outing_prob > 0 && p.hunt_outing_prob <= 1)) { std::fprintf(stderr, "abortando: --hunt-outing-prob debe estar en (0, 1]\n"); return 2; }
     if ((p.hunt_farms || p.hunt_outing_prob < 1) && p.hunt_mode != 1) { std::fprintf(stderr, "abortando: --hunt-farms y --hunt-outing-prob requieren --hunt-mode 1\n"); return 2; }
     if (p.hunt_chilla_ratio < 0 || p.hunt_p_culpeo * p.hunt_chilla_ratio > 1 || p.hunt_radius <= 0 || p.dog_leash < 0) { std::fprintf(stderr, "abortando: parámetros de cacería o correa fuera de rango\n"); return 2; }
+    if (p.hunt_fear_radius >= 0 && p.hunt_fear_radius < p.hunt_radius) { std::fprintf(stderr, "abortando: --hunt-fear-radius debe ser >= --hunt-radius\n"); return 2; }
 
     double sum = 0; int cnt = 0;
     for (uint64_t s = 0; s < n_seeds; ++s) {
